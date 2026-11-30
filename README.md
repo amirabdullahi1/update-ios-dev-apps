@@ -11,7 +11,7 @@ If you install your own apps on your iPhone or iPad from Xcode with a **free App
 - It finds the Xcode projects in a folder you choose (for example `~/Developer`).
 - It checks which of those apps are actually installed on your iPhone or iPad.
 - About 3 days before an app's profile expires, it gets a fresh profile from Apple, rebuilds the app and reinstalls it over the old copy, without a cable. App data is kept.
-- It shows a notification when it's done (*"iOS dev apps updated: Striplight good for 7 more days"*) or if something needs your attention.
+- It shows a notification when it's done (*"iOS dev apps updated: MyApp good for 7 more days"*) or if something needs your attention.
 
 You don't need any setup per app. When you make a new app and install it from Xcode once, it's picked up automatically.
 
