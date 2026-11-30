@@ -2,7 +2,7 @@ class UpdateIosDevApps < Formula
   desc "Keep iOS apps sideloaded with a free Apple ID from expiring after 7 days"
   homepage "https://github.com/amirabdullahi1/update-ios-dev-apps"
   url "https://github.com/amirabdullahi1/update-ios-dev-apps/archive/refs/tags/v1.0.0.tar.gz"
-  sha256 "REPLACE_WITH_RELEASE_SHA256"
+  sha256 "c2d3125ede516f444d343b966451014de9e8c52f725a5904d0ac92b09bd40087"
   license "MIT"
   head "https://github.com/amirabdullahi1/update-ios-dev-apps.git", branch: "main"
 
