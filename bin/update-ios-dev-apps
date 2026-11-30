@@ -1,0 +1,612 @@
+#!/bin/bash
+#
+# update-ios-dev-apps
+#
+# Keeps the iOS apps you build and sideload with a free Apple ID ("Personal Team")
+# from expiring. Apps signed that way stop opening 7 days after install. This tool
+# finds your Xcode projects, checks which of them are installed on your iPhone or
+# iPad, and shortly before each one's provisioning profile expires it gets a fresh
+# profile, rebuilds the app and reinstalls it over the old copy (app data is kept).
+#
+# Run `update-ios-dev-apps help` for usage.
+
+VERSION="1.0.0"
+NAME="update-ios-dev-apps"
+APP_NAME="Update iOS Dev Apps"
+
+# --------------------------------------------------------------- locations ---
+CONFIG_FILE="${UPDATE_IOS_DEV_APPS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/$NAME/config}"
+CACHE_DIR="$HOME/Library/Caches/$NAME"
+LOG_FILE="$HOME/Library/Logs/$NAME.log"
+HELPER_APP="$HOME/Applications/$APP_NAME.app"
+NOTIFY_FILE="$CACHE_DIR/notify.txt"
+ID_PREFIX="com.$(id -un | tr -c 'A-Za-z0-9-\n' '-')"
+LABEL="$ID_PREFIX.$NAME"          # launchd job label and helper app bundle id
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+PROFILE_DIRS=("$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+              "$HOME/Library/MobileDevice/Provisioning Profiles")
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+
+# Where our bundled files (helper app script, icon) live, following symlinks
+# (Homebrew and the installer both symlink this command onto your PATH).
+self="$0"
+while [ -L "$self" ]; do
+  target="$(readlink "$self")"
+  case "$target" in /*) self="$target" ;; *) self="$(dirname "$self")/$target" ;; esac
+done
+SHARE_DIR="$(cd "$(dirname "$self")/.." && pwd)/share/$NAME"
+
+# ---------------------------------------------- settings (see config file) ---
+PROJECTS_DIR=""
+TEAM_IDS=""
+DEVICE_IDS=""
+RENEW_WHEN_HOURS_LEFT=72
+FORCE_RENEW_MIN_AGE_HOURS=12
+CHECK_EVERY_HOURS=6
+SEARCH_DEPTH=3
+CONFIGURATION="Debug"
+
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+
+# ------------------------------------------------------------------ helpers ---
+log()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+die()  { echo "error: $*" >&2; exit 1; }
+bold() { if [ -t 1 ]; then printf '\033[1m%s\033[0m\n' "$*"; else echo "$*"; fi; }
+
+load_config() {
+  [ -f "$CONFIG_FILE" ] || return 1
+  # shellcheck disable=SC1090
+  . "$CONFIG_FILE"
+  [ -n "$PROJECTS_DIR" ] && [ -n "$TEAM_IDS" ] && [ -n "$DEVICE_IDS" ]
+}
+
+# Notifications are posted by the helper app so they carry its name and icon.
+notify() {
+  mkdir -p "$CACHE_DIR"
+  printf '%s\n%s\n' "$1" "$2" > "$NOTIFY_FILE"
+  if [ -n "$UPDATE_UNDER_APP" ]; then
+    return 0                                   # the helper app shows it after we exit
+  elif [ -d "$HELPER_APP" ]; then
+    /usr/bin/open -g "$HELPER_APP"             # run from Terminal: ask the app to show it
+  else
+    rm -f "$NOTIFY_FILE"                       # not set up yet: plain notification
+    /usr/bin/osascript -e "display notification \"$2\" with title \"$1\"" >/dev/null 2>&1
+  fi
+  return 0
+}
+
+# Prints "uuid expires_epoch created_epoch" for a .mobileprovision file.
+profile_info() {
+  local x u e c
+  x="$(security cms -D -i "$1" 2>/dev/null)" || return 1
+  u="$(echo "$x" | plutil -extract UUID raw -o - - 2>/dev/null)"
+  e="$(echo "$x" | plutil -extract ExpirationDate raw -o - - 2>/dev/null)"
+  c="$(echo "$x" | plutil -extract CreationDate raw -o - - 2>/dev/null)"
+  [ -n "$u" ] && [ -n "$e" ] && [ -n "$c" ] || return 1
+  echo "$u $(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$e" +%s) $(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$c" +%s)"
+}
+fmt_date() { date -r "$1" '+%a %b %-d, %-I:%M %p'; }
+
+# Is this device reachable right now (USB or same Wi-Fi)?
+device_reachable() {
+  xcrun devicectl list devices 2>/dev/null | grep -F "$1" | grep -qE '[[:space:]](available|connected)'
+}
+
+# Bundle IDs installed on a device, one per line.
+device_apps() {
+  local tmp; tmp="$(mktemp)"
+  xcrun devicectl device info apps --device "$1" --json-output "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+  /usr/bin/python3 -c '
+import json, sys
+for a in json.load(open(sys.argv[1]))["result"]["apps"]:
+    if a.get("bundleIdentifier"): print(a["bundleIdentifier"])' "$tmp"
+  local rc=$?; rm -f "$tmp"; return $rc
+}
+
+# Physical, paired iOS/iPadOS devices: "udid<TAB>name<TAB>type" per line.
+list_physical_devices() {
+  local tmp; tmp="$(mktemp)"
+  xcrun devicectl list devices --json-output "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+  /usr/bin/python3 -c '
+import json, sys
+for d in json.load(open(sys.argv[1]))["result"]["devices"]:
+    hp, cp = d.get("hardwareProperties", {}), d.get("connectionProperties", {})
+    if hp.get("reality") != "physical" or hp.get("platform") not in ("iOS", "iPadOS"): continue
+    if cp.get("pairingState") != "paired": continue
+    print("\t".join([hp.get("udid", ""), d.get("deviceProperties", {}).get("name", "?"), hp.get("deviceType", "")]))' "$tmp"
+  local rc=$?; rm -f "$tmp"; return $rc
+}
+
+in_list() { local x; for x in $2; do [ "$x" = "$1" ] && return 0; done; return 1; }
+
+# ===================================================================== run ===
+cmd_run() {
+  local FORCE=0 DRY=0 a
+  for a in "$@"; do
+    case "$a" in
+      --force) FORCE=1 ;;
+      --dry-run) DRY=1 ;;
+      *) die "unknown option for run: $a" ;;
+    esac
+  done
+  load_config || die "not set up yet. Run: $NAME setup"
+  [ -d "$PROJECTS_DIR" ] || { log "Projects folder not readable: $PROJECTS_DIR (if it's in Desktop/Documents, allow \"$APP_NAME\" access in System Settings > Privacy & Security > Files and Folders)."; exit 1; }
+  mkdir -p "$CACHE_DIR/builds" "$CACHE_DIR/logs"
+
+  # One run at a time (a lock older than 2 hours is treated as stale).
+  local lock="$CACHE_DIR/run.lock"
+  if ! mkdir "$lock" 2>/dev/null; then
+    if [ -n "$(find "$lock" -maxdepth 0 -mmin +120 2>/dev/null)" ]; then
+      rm -rf "$lock"; mkdir "$lock"
+    else
+      log "Another run is in progress; exiting."; return 0
+    fi
+  fi
+  trap 'rm -rf "'"$lock"'"' EXIT
+
+  # Which devices can we reach, and what's installed on them?
+  local reachable="" d
+  for d in $DEVICE_IDS; do
+    if device_reachable "$d"; then
+      if device_apps "$d" > "$CACHE_DIR/apps-$d.txt"; then
+        reachable="$reachable $d"
+      else
+        log "Device $d: couldn't list its apps (locked or not trusted?); skipping it this time."
+      fi
+    fi
+  done
+  if [ -z "$reachable" ]; then
+    log "No device reachable right now; will try again next run."
+    return 0
+  fi
+
+  local now renew_at ok=() failed=() considered=0 min_left="" signin_expired=0
+  now=$(date +%s)
+  renew_at=$(( RENEW_WHEN_HOURS_LEFT * 3600 ))
+
+  local proj
+  while IFS= read -r proj; do
+    local dir name ws scheme settings plat team bundle wrapper container=()
+    dir="$(dirname "$proj")"; name="$(basename "$proj" .xcodeproj)"
+
+    # Cheap pre-check: skip projects that don't mention any of our teams.
+    local t hit=0
+    for t in $TEAM_IDS; do grep -q "DEVELOPMENT_TEAM = $t;" "$proj/project.pbxproj" 2>/dev/null && hit=1; done
+    [ $hit -eq 1 ] || continue
+
+    # Prefer a sibling workspace (CocoaPods etc.) if there is one.
+    ws="$(find "$dir" -maxdepth 1 -name '*.xcworkspace' ! -path '*.xcodeproj/*' 2>/dev/null | head -1)"
+    if [ -n "$ws" ]; then container=(-workspace "$ws"); else container=(-project "$proj"); fi
+
+    # The scheme named like the project, else the first one.
+    scheme="$(xcodebuild "${container[@]}" -list -json 2>/dev/null < /dev/null | /usr/bin/python3 -c '
+import json, sys
+try: d = json.load(sys.stdin)
+except Exception: sys.exit()
+s = (d.get("project") or d.get("workspace") or {}).get("schemes", [])
+print(sys.argv[1] if sys.argv[1] in s else (s[0] if s else ""))' "$name")"
+    [ -n "$scheme" ] || continue
+
+    settings="$(xcodebuild "${container[@]}" -scheme "$scheme" -configuration "$CONFIGURATION" \
+                -destination 'generic/platform=iOS' -showBuildSettings 2>/dev/null < /dev/null)"
+    get() { echo "$settings" | awk -F' = ' -v k="$1" '$1 ~ "^ *"k"$" {print $2; exit}'; }
+    plat="$(get PLATFORM_NAME)"; team="$(get DEVELOPMENT_TEAM)"
+    bundle="$(get PRODUCT_BUNDLE_IDENTIFIER)"; wrapper="$(get WRAPPER_NAME)"
+    [ "$plat" = "iphoneos" ] && in_list "$team" "$TEAM_IDS" && [ -n "$bundle" ] || continue
+
+    # Which reachable devices have this app installed?
+    local targets=""
+    for d in $reachable; do grep -Fxq "$bundle" "$CACHE_DIR/apps-$d.txt" && targets="$targets $d"; done
+    if [ -z "$targets" ]; then
+      [ $DRY -eq 1 ] && log "$name ($bundle): not installed on a reachable device, skipping."
+      continue
+    fi
+    considered=$((considered + 1))
+
+    local dd app info puuid pexp pcreated left renew=0
+    dd="$CACHE_DIR/builds/$bundle"
+    app="$dd/Build/Products/$CONFIGURATION-iphoneos/$wrapper"
+
+    # How long does the profile from our last build have left?
+    if info="$(profile_info "$app/embedded.mobileprovision")"; then
+      read -r puuid pexp pcreated <<< "$info"
+      left=$(( pexp - now ))
+      if [ $left -lt $renew_at ]; then
+        renew=1
+      elif [ $FORCE -eq 1 ] && [ $(( now - pcreated )) -ge $(( FORCE_RENEW_MIN_AGE_HOURS * 3600 )) ]; then
+        renew=1
+      elif [ $FORCE -eq 0 ]; then
+        log "$name: profile good until $(fmt_date "$pexp") ($(( left / 3600 ))h left), not due yet."
+        continue
+      fi
+    else
+      puuid=""; renew=1                          # never built by this tool: build it now
+    fi
+
+    if [ $DRY -eq 1 ]; then
+      log "$name ($bundle): WOULD update on$targets (scheme $scheme, new profile: $([ $renew -eq 1 ] && echo yes || echo no))."
+      continue
+    fi
+
+    # Xcode reuses a still-valid cached profile, so a rebuild alone would not extend
+    # the expiry. Move the old one aside so Xcode must fetch a fresh one.
+    local backup=""
+    if [ $renew -eq 1 ] && [ -n "$puuid" ]; then
+      backup="$CACHE_DIR/$puuid.mobileprovision.bak"
+      cp "$app/embedded.mobileprovision" "$backup" 2>/dev/null
+      for t in "${PROFILE_DIRS[@]}"; do rm -f "$t/$puuid.mobileprovision"; done
+      log "$name: removed old profile (expires $(fmt_date "$pexp")) so Xcode fetches a new one."
+    fi
+
+    log "$name ($bundle): building…"
+    local blog="$CACHE_DIR/logs/$bundle.build.log"
+    if ! xcodebuild "${container[@]}" -scheme "$scheme" -configuration "$CONFIGURATION" \
+          -destination 'generic/platform=iOS' -derivedDataPath "$dd" \
+          -allowProvisioningUpdates build > "$blog" 2>&1 < /dev/null; then
+      log "$name: BUILD FAILED. Full log: $blog"
+      grep -E "error:" "$blog" | head -5 | sed 's/^/    /'
+      if grep -qE "Unable to log in with account|login details .* were rejected|No Accounts" "$blog"; then
+        signin_expired=1
+        log "    -> Xcode's Apple ID sign-in has expired: open Xcode > Settings > Accounts and sign in again."
+      fi
+      # Put the old (still valid) profile back so nothing is worse than before.
+      if [ -n "$backup" ] && [ -f "$backup" ]; then
+        mkdir -p "${PROFILE_DIRS[0]}"
+        cp "$backup" "${PROFILE_DIRS[0]}/$puuid.mobileprovision" && rm -f "$backup"
+        log "$name: restored previous profile (still valid until $(fmt_date "$pexp"))."
+      fi
+      failed+=("$name"); continue
+    fi
+    rm -f "$backup"
+
+    local nuuid nexp ncreated nleft all_ok=1
+    if ! info="$(profile_info "$app/embedded.mobileprovision")"; then
+      log "$name: built app has no readable provisioning profile; not installing."
+      failed+=("$name"); continue
+    fi
+    read -r nuuid nexp ncreated <<< "$info"
+    nleft=$(( nexp - now ))
+
+    for d in $targets; do
+      log "$name: installing on $d…"
+      if ! xcrun devicectl device install app --device "$d" "$app" > "$CACHE_DIR/logs/$bundle.install.log" 2>&1 < /dev/null; then
+        log "$name: INSTALL FAILED on $d. Full log: $CACHE_DIR/logs/$bundle.install.log"
+        tail -5 "$CACHE_DIR/logs/$bundle.install.log" | sed 's/^/    /'
+        all_ok=0
+      fi
+    done
+    if [ $all_ok -eq 0 ]; then
+      failed+=("$name")
+    elif [ $nleft -lt $renew_at ]; then
+      log "$name: installed, but Xcode did not issue a new profile (expires $(fmt_date "$nexp")). Will retry next run."
+      failed+=("$name")
+    else
+      log "$name: updated. Profile good until $(fmt_date "$nexp")."
+      ok+=("$name")
+      if [ -z "$min_left" ] || [ $nleft -lt $min_left ]; then min_left=$nleft; fi
+    fi
+  done < <(find "$PROJECTS_DIR" -maxdepth "$SEARCH_DEPTH" -name '*.xcodeproj' -type d \
+             ! -path '*/Pods/*' ! -path '*/.build/*' ! -path '*/DerivedData/*' ! -path '*/Carthage/*' 2>/dev/null)
+
+  log "Done. Installed dev apps found: $considered. Updated: ${#ok[@]}. Failed: ${#failed[@]}."
+  [ $DRY -eq 1 ] && return 0
+  if [ ${#failed[@]} -gt 0 ]; then
+    if [ $signin_expired -eq 1 ]; then
+      notify "iOS dev app update failed" "Sign in again in Xcode > Settings > Accounts"
+    else
+      notify "iOS dev app update failed" "See ~/Library/Logs/$NAME.log"
+    fi
+    return 1
+  fi
+  if [ ${#ok[@]} -gt 0 ]; then
+    local names days
+    names="$(printf '%s, ' "${ok[@]}")"; names="${names%, }"
+    days=$(( (min_left + 43200) / 86400 ))
+    notify "iOS dev apps updated" "$names good for $days more days"
+  fi
+  return 0
+}
+
+# =================================================================== setup ===
+YES=0
+ask() {   # ask "question" "default" -> prints answer
+  local ans
+  if [ $YES -eq 1 ] || [ ! -r /dev/tty ]; then echo "$2"; return; fi
+  printf '%s [%s]: ' "$1" "$2" > /dev/tty
+  read -r ans < /dev/tty
+  echo "${ans:-$2}"
+}
+
+xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+guess_projects_dir() {
+  local d
+  for d in "$HOME/Developer" "$HOME/Projects" "$HOME/Code" "$HOME/src" "$HOME/GitHub" "$HOME/Documents" "$HOME/Desktop"; do
+    [ -d "$d" ] || continue
+    if [ -n "$(find "$d" -maxdepth "$SEARCH_DEPTH" -name '*.xcodeproj' -type d 2>/dev/null | head -1)" ]; then
+      echo "$d"; return
+    fi
+  done
+  echo "$HOME/Developer"
+}
+
+build_helper_app() {
+  local cmd="$1" tmp
+  [ -f "$SHARE_DIR/helper.applescript" ] || die "missing $SHARE_DIR/helper.applescript (broken install?)"
+  tmp="$(mktemp -d)"
+  # Fill in absolute paths (escaped for an AppleScript string literal).
+  local esc_cmd esc_log esc_notify
+  esc_cmd="$(printf '%s' "$cmd" | sed 's/[\\"]/\\&/g')"
+  esc_log="$(printf '%s' "$LOG_FILE" | sed 's/[\\"]/\\&/g')"
+  esc_notify="$(printf '%s' "$NOTIFY_FILE" | sed 's/[\\"]/\\&/g')"
+  awk -v c="$esc_cmd" -v l="$esc_log" -v n="$esc_notify" \
+    '{ gsub(/__CMD__/, c); gsub(/__LOG__/, l); gsub(/__NOTIFY__/, n); print }' \
+    "$SHARE_DIR/helper.applescript" > "$tmp/main.applescript"
+
+  mkdir -p "$(dirname "$HELPER_APP")"
+  [ -d "$HELPER_APP" ] && "$LSREGISTER" -u "$HELPER_APP" >/dev/null 2>&1
+  rm -rf "$HELPER_APP"
+  osacompile -o "$HELPER_APP" "$tmp/main.applescript" 2>/dev/null || die "osacompile failed"
+
+  local p="$HELPER_APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $LABEL" "$p" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string $LABEL" "$p"
+  /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$p" 2>/dev/null
+  /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $APP_NAME" "$p" 2>/dev/null
+  /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $VERSION" "$p" 2>/dev/null
+  local why="Reads your Xcode projects so it can rebuild your iOS apps before they expire."
+  local k
+  for k in NSDesktopFolderUsageDescription NSDocumentsFolderUsageDescription NSDownloadsFolderUsageDescription; do
+    /usr/libexec/PlistBuddy -c "Add :$k string $why" "$p" 2>/dev/null
+  done
+
+  # Our icon instead of the default script icon.
+  if [ -f "$SHARE_DIR/AppIcon.png" ]; then
+    local set="$tmp/AppIcon.iconset" s
+    mkdir -p "$set"
+    for s in 16 32 128 256 512; do
+      sips -z $s $s "$SHARE_DIR/AppIcon.png" --out "$set/icon_${s}x${s}.png" >/dev/null
+      sips -z $((s*2)) $((s*2)) "$SHARE_DIR/AppIcon.png" --out "$set/icon_${s}x${s}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$set" -o "$HELPER_APP/Contents/Resources/applet.icns"
+    rm -f "$HELPER_APP/Contents/Resources/Assets.car"
+    /usr/libexec/PlistBuddy -c "Delete :CFBundleIconName" "$p" 2>/dev/null
+  fi
+
+  codesign -f -s - "$HELPER_APP" >/dev/null 2>&1 || die "codesign failed"
+  touch "$HELPER_APP"
+  "$LSREGISTER" -f "$HELPER_APP" >/dev/null 2>&1
+  rm -rf "$tmp"
+}
+
+install_launch_agent() {
+  local interval=$(( CHECK_EVERY_HOURS * 3600 ))
+  mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG_FILE")"
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/open</string>
+    <string>-g</string>
+    <string>$(xml_escape "$HELPER_APP")</string>
+  </array>
+  <!-- Checks every $CHECK_EVERY_HOURS hours and at login; apps are only rebuilt when due. -->
+  <key>StartInterval</key>
+  <integer>$interval</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>$(xml_escape "$LOG_FILE")</string>
+  <key>StandardErrorPath</key>
+  <string>$(xml_escape "$LOG_FILE")</string>
+</dict>
+</plist>
+EOF
+  plutil -lint "$PLIST" >/dev/null || die "generated an invalid launchd plist"
+  launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" || die "launchctl bootstrap failed"
+}
+
+cmd_setup() {
+  local opt_dir="" opt_teams="" opt_devices=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --projects-dir) opt_dir="$2"; shift 2 ;;
+      --team)         opt_teams="$opt_teams $2"; shift 2 ;;
+      --device)       opt_devices="$opt_devices $2"; shift 2 ;;
+      --yes|-y)       YES=1; shift ;;
+      *) die "unknown option for setup: $1" ;;
+    esac
+  done
+
+  bold "$APP_NAME setup"
+  echo
+
+  # Requirements.
+  [ "$(uname)" = "Darwin" ] || die "macOS only."
+  xcodebuild -version >/dev/null 2>&1 || die "Xcode is required (and selected: sudo xcode-select -s /Applications/Xcode.app)."
+  xcrun devicectl --version >/dev/null 2>&1 || die "xcrun devicectl not found; Xcode 15 or later is required."
+  echo "✓ $(xcodebuild -version | head -1)"
+
+  [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+
+  # 1. Projects folder.
+  local dir="${opt_dir:-${PROJECTS_DIR:-$(guess_projects_dir)}}"
+  [ -z "$opt_dir" ] && dir="$(ask "Folder that contains your Xcode projects" "$dir")"
+  dir="${dir/#\~/$HOME}"
+  [ -d "$dir" ] || die "folder not found: $dir"
+  dir="$(cd "$dir" && pwd)"
+  echo "✓ Projects folder: $dir"
+
+  # 2. Signing team(s).
+  local teams="$opt_teams"
+  if [ -z "$teams" ]; then
+    local found
+    found="$(find "$dir" -maxdepth "$SEARCH_DEPTH" -name project.pbxproj -path '*.xcodeproj/*' -exec grep -ho 'DEVELOPMENT_TEAM = [A-Z0-9]*;' {} + 2>/dev/null \
+             | sed 's/DEVELOPMENT_TEAM = //; s/;//' | sort | uniq -c | sort -rn | awk '{print $2}' | tr '\n' ' ')"
+    found="${found% }"
+    [ -n "$TEAM_IDS" ] && found="$TEAM_IDS"
+    if [ -z "$found" ]; then
+      echo "  No signing team found in your projects. Open a project in Xcode, choose your"
+      echo "  team under Signing & Capabilities (your free Apple ID works), then rerun setup."
+      die "no team"
+    fi
+    teams="$(ask "Signing team ID(s) to look after (space-separated)" "$found")"
+  fi
+  teams="$(echo $teams)"
+  echo "✓ Teams: $teams"
+
+  # 3. Device(s).
+  local devices="$opt_devices"
+  if [ -z "$devices" ]; then
+    local list
+    list="$(list_physical_devices)"
+    if [ -z "$list" ]; then
+      echo "  No paired iPhone or iPad found. Connect it with a cable, unlock it, tap Trust,"
+      echo "  and run one app from Xcode on it once. Then rerun setup."
+      die "no device"
+    fi
+    echo "  Paired devices:"
+    echo "$list" | awk -F'\t' '{printf "    %s  (%s, %s)\n", $1, $2, $3}'
+    local all; all="$(echo "$list" | cut -f1 | tr '\n' ' ')"; all="${all% }"
+    [ -n "$DEVICE_IDS" ] && all="$DEVICE_IDS"
+    devices="$(ask "Device UDID(s) to keep apps alive on (space-separated)" "$all")"
+  fi
+  devices="$(echo $devices)"
+  echo "✓ Devices: $devices"
+
+  # 4. Write the config.
+  mkdir -p "$(dirname "$CONFIG_FILE")"
+  cat > "$CONFIG_FILE" <<EOF
+# $NAME configuration. Edit, then run: $NAME setup --yes   (to apply)
+PROJECTS_DIR="$dir"
+TEAM_IDS="$teams"
+DEVICE_IDS="$devices"
+
+# Renew an app's profile when it has this many hours left (free profiles last 168).
+RENEW_WHEN_HOURS_LEFT=$RENEW_WHEN_HOURS_LEFT
+# 'run --force' fetches a new profile only if the current one is at least this old.
+FORCE_RENEW_MIN_AGE_HOURS=$FORCE_RENEW_MIN_AGE_HOURS
+# How often the background job checks.
+CHECK_EVERY_HOURS=$CHECK_EVERY_HOURS
+# How many folder levels below PROJECTS_DIR to look for .xcodeproj files.
+SEARCH_DEPTH=$SEARCH_DEPTH
+# Build configuration (Debug matches pressing Run in Xcode).
+CONFIGURATION="$CONFIGURATION"
+EOF
+  echo "✓ Config written: $CONFIG_FILE"
+
+  # 5. Helper app + background job.
+  local cmd
+  cmd="$(command -v "$NAME" 2>/dev/null)"
+  [ -n "$cmd" ] || cmd="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  build_helper_app "$cmd"
+  echo "✓ Helper app: $HELPER_APP"
+  install_launch_agent
+  echo "✓ Background job: $LABEL (every $CHECK_EVERY_HOURS h and at login)"
+
+  echo
+  bold "Almost done"
+  echo "A first check is starting now. If macOS asks:"
+  echo "  • \"$APP_NAME\" would like to access files in your … folder  →  Allow"
+  echo "  • \"$APP_NAME\" would like to send notifications            →  Allow"
+  echo
+  echo "See what it did:     $NAME logs"
+  echo "Update everything:   $NAME run --force"
+  echo "Status:              $NAME status"
+}
+
+# ================================================================== status ===
+cmd_status() {
+  if ! load_config; then echo "Not set up. Run: $NAME setup"; return 1; fi
+  bold "Config ($CONFIG_FILE)"
+  echo "  Projects: $PROJECTS_DIR"
+  echo "  Teams:    $TEAM_IDS"
+  echo "  Devices:  $DEVICE_IDS"
+  echo
+  bold "Background job"
+  if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+    echo "  loaded ($LABEL), checks every $CHECK_EVERY_HOURS h"
+  else
+    echo "  NOT loaded. Run: $NAME setup --yes"
+  fi
+  echo
+  bold "Apps (from the last build of each)"
+  local f any=0 info u e c
+  while IFS= read -r f; do
+    any=1
+    if info="$(profile_info "$f")"; then
+      read -r u e c <<< "$info"
+      local app; app="$(basename "$(dirname "$f")" .app)"
+      printf '  %-24s profile expires %s (%sh left)\n' "$app" "$(fmt_date "$e")" "$(( (e - $(date +%s)) / 3600 ))"
+    fi
+  done < <(find "$CACHE_DIR/builds" -maxdepth 6 -path '*-iphoneos/*.app/embedded.mobileprovision' 2>/dev/null)
+  [ $any -eq 1 ] || echo "  none yet"
+  echo
+  bold "Last log lines ($LOG_FILE)"
+  tail -5 "$LOG_FILE" 2>/dev/null | sed 's/^/  /'
+}
+
+# =============================================================== uninstall ===
+cmd_uninstall() {
+  local purge=0
+  [ "$1" = "--purge" ] && purge=1
+  launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 && echo "✓ Stopped background job"
+  rm -f "$PLIST" && echo "✓ Removed $PLIST"
+  if [ -d "$HELPER_APP" ]; then
+    "$LSREGISTER" -u "$HELPER_APP" >/dev/null 2>&1
+    rm -rf "$HELPER_APP" && echo "✓ Removed $HELPER_APP"
+  fi
+  rm -rf "$CACHE_DIR" && echo "✓ Removed $CACHE_DIR"
+  if [ $purge -eq 1 ]; then
+    rm -f "$CONFIG_FILE" "$LOG_FILE"; rmdir "$(dirname "$CONFIG_FILE")" 2>/dev/null
+    echo "✓ Removed config and log"
+  else
+    echo "  Kept $CONFIG_FILE and $LOG_FILE (use --purge to remove them)"
+  fi
+  echo "Apps already on your devices are untouched; they'll expire on their normal date."
+}
+
+# ==================================================================== help ===
+cmd_help() {
+  cat <<EOF
+$NAME $VERSION
+Keeps iOS apps you sideload with a free Apple ID from expiring after 7 days.
+
+Usage:
+  $NAME setup [--projects-dir DIR] [--team ID]... [--device UDID]... [--yes]
+        Configure, install the helper app and start the background job.
+  $NAME run [--force] [--dry-run]
+        Check now and update any app that is due (this is what the job runs).
+        --force    update every installed app now
+        --dry-run  show what would happen, change nothing
+  $NAME status       Show config, job state and each app's profile expiry.
+  $NAME logs [-f]    Show (or follow) the log.
+  $NAME uninstall [--purge]
+        Stop the job and remove the helper app (--purge also removes config + log).
+  $NAME version
+
+Config: $CONFIG_FILE
+Log:    $LOG_FILE
+EOF
+}
+
+# ==================================================================== main ===
+sub="${1:-help}"; [ $# -gt 0 ] && shift
+case "$sub" in
+  run)        cmd_run "$@" ;;
+  setup)      cmd_setup "$@" ;;
+  status)     cmd_status ;;
+  logs)       if [ "$1" = "-f" ]; then tail -f "$LOG_FILE"; else tail -n 50 "$LOG_FILE" 2>/dev/null; fi ;;
+  uninstall)  cmd_uninstall "$@" ;;
+  version|--version|-v) echo "$NAME $VERSION" ;;
+  help|--help|-h) cmd_help ;;
+  *) echo "unknown command: $sub" >&2; cmd_help >&2; exit 2 ;;
+esac
