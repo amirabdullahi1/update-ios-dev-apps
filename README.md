@@ -44,6 +44,15 @@ curl -fsSL https://raw.githubusercontent.com/amirabdullahi1/update-ios-dev-apps/
 
 This downloads the tool to `~/.local/share/update-ios-dev-apps`, puts the command in `~/.local/bin`, and starts setup. Read [`install.sh`](install.sh) first if you like. It's short.
 
+If `~/.local/bin` isn't on your PATH yet, the installer adds it to your shell's startup file (`~/.zshrc`, `~/.bash_profile`, or a file in `~/.config/fish/conf.d/`). It adds this one marked line:
+
+```sh
+# Added by the update-ios-dev-apps installer
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Open a new Terminal window afterwards to use the `update-ios-dev-apps` command. If you'd rather edit the file yourself, add `--no-modify-path` (with curl: `… | bash -s -- --no-modify-path`). Uninstalling removes the line again.
+
 ### Option 3: Clone the repository
 
 ```sh
@@ -52,7 +61,7 @@ cd update-ios-dev-apps
 ./install.sh
 ```
 
-This is the same as option 2, but uses your local copy. Afterwards you can delete the clone.
+This is the same as option 2, including the PATH step and `--no-modify-path`, but it uses your local copy. Afterwards you can delete the clone.
 
 | | Homebrew | One-line installer | Clone |
 |---|---|---|---|
@@ -173,7 +182,7 @@ update-ios-dev-apps uninstall           # stop the job, remove the helper app an
 update-ios-dev-apps uninstall --purge   # …and the config and log
 ```
 
-Then remove the command itself. Use `brew uninstall update-ios-dev-apps` for Homebrew, or `./install.sh --uninstall` for the other two options. Apps already on your devices stay there and expire on their usual date.
+Then remove the command itself. Use `brew uninstall update-ios-dev-apps` for Homebrew, or `./install.sh --uninstall` for the other two options. `--uninstall` also does the `uninstall --purge` step and removes the PATH line the installer added. Apps already on your devices stay there and expire on their usual date.
 
 ## Icon
 
