@@ -29,11 +29,12 @@ There are three ways to install it. All three end with the same `update-ios-dev-
 
 ```sh
 brew tap amirabdullahi1/update-ios-dev-apps https://github.com/amirabdullahi1/update-ios-dev-apps
+brew trust --formula amirabdullahi1/update-ios-dev-apps/update-ios-dev-apps
 brew install update-ios-dev-apps
 update-ios-dev-apps setup
 ```
 
-Update later with `brew upgrade update-ios-dev-apps`. This repository doubles as its own Homebrew "tap", and the formula lives in [`Formula/`](Formula/update-ios-dev-apps.rb). To try the newest unreleased code, use `brew install --HEAD update-ios-dev-apps`.
+Recent Homebrew versions refuse formulas from third-party taps until you trust them, which is what the `brew trust` line does. It only trusts this one formula. Update later with `brew upgrade update-ios-dev-apps`. This repository doubles as its own Homebrew "tap", and the formula lives in [`Formula/`](Formula/update-ios-dev-apps.rb). To try the newest unreleased code, use `brew install --HEAD update-ios-dev-apps`.
 
 ### Option 2: One-line installer (no Homebrew needed)
 
